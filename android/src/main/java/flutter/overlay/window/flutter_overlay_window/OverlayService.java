@@ -28,6 +28,7 @@ import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.WindowManager;
+import android.widget.ImageView;
 
 import androidx.annotation.Nullable;
 import androidx.annotation.RequiresApi;
@@ -63,6 +64,8 @@ public class OverlayService extends Service implements View.OnTouchListener {
     public static boolean isRunning = false;
     private WindowManager windowManager = null;
     private FlutterView flutterView;
+    private ImageView previewWindow;
+    private ResizePreview preview;
     private FlutterEngine overlayEngine;
     private boolean screenReceiverRegistered = false;
     private final BroadcastReceiver screenReceiver = new BroadcastReceiver() {
@@ -109,6 +112,7 @@ public class OverlayService extends Service implements View.OnTouchListener {
     @RequiresApi(api = Build.VERSION_CODES.M)
     @Override
     public void onDestroy() {
+        releasePreviewWindow();
         Log.d("OverLay", "Destroying the overlay window service");
         isRunning = false;
         updateAnimationLifecycle();
@@ -145,6 +149,7 @@ public class OverlayService extends Service implements View.OnTouchListener {
     @RequiresApi(api = Build.VERSION_CODES.JELLY_BEAN_MR1)
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        releasePreviewWindow();
         mResources = getApplicationContext().getResources();
 
         if (intent == null) {
@@ -252,6 +257,11 @@ public class OverlayService extends Service implements View.OnTouchListener {
             params.alpha = MAXIMUM_OPACITY_ALLOWED_FOR_S_AND_HIGHER;
         }
         params.gravity = WindowSetup.gravity;
+        // Resizing a centered window changes its top-left position. Do not animate
+        // that offset independently of the new buffer size.
+        if (Build.VERSION.SDK_INT >= 34 && params.gravity == Gravity.CENTER) {
+            params.setCanPlayMoveAnimation(false);
+        }
         flutterView.setOnTouchListener(this);
         try {
             windowManager.addView(flutterView, params);
@@ -281,6 +291,10 @@ public class OverlayService extends Service implements View.OnTouchListener {
             return START_NOT_STICKY;
         }
         moveOverlay(dx, dy, null);
+        // Establish both crosshair windows before the move panel is added.
+        if (params.gravity == Gravity.CENTER && !WindowSetup.enableDrag) {
+            previewWindow = ResizePreview.attach(windowManager, flutterView, params);
+        }
         return START_NOT_STICKY;
     }
 
@@ -344,12 +358,31 @@ public class OverlayService extends Service implements View.OnTouchListener {
         }
     }
 
+    private void releasePreviewWindow() {
+        if (preview != null) preview.finish();
+        if (previewWindow != null) {
+            windowManager.removeViewImmediate(previewWindow);
+            previewWindow = null;
+        }
+    }
+
     private void resizeOverlay(int width, int height, boolean enableDrag, MethodChannel.Result result) {
+        if (preview != null) preview.finish();
         if (windowManager != null && flutterView != null) {
             WindowManager.LayoutParams params = (WindowManager.LayoutParams) flutterView.getLayoutParams();
+            WindowSetup.enableDrag = enableDrag;
+            if (previewWindow != null && width > 1 && height > 1 && params.gravity == Gravity.CENTER && !enableDrag &&
+                    (dpToPx(width) != params.width || dpToPx(height) != params.height) &&
+                    flutterView.getChildAt(0) instanceof FlutterTextureView) {
+                preview = new ResizePreview(windowManager, previewWindow, flutterView, (FlutterTextureView) flutterView.getChildAt(0), params, () -> {
+                    preview = null;
+                    result.success(true);
+                });
+                if (preview.start(dpToPx(width), dpToPx(height))) return;
+                preview = null;
+            }
             params.width = (width == -1999 || width == -1) ? -1 : dpToPx(width);
             params.height = (height == -1999 || height == -1) ? -1 : dpToPx(height);
-            WindowSetup.enableDrag = enableDrag;
             windowManager.updateViewLayout(flutterView, params);
             result.success(true);
         } else {
